@@ -1,0 +1,160 @@
+name: Build Android APK (Text to MP3 - TTS)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract source ZIP automatically
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v unzip >/dev/null 2>&1 || (sudo apt-get update -y && sudo apt-get install -y unzip)
+          ZIP_FILE=$(ls -1 *.zip 2>/dev/null | head -n 1 || true)
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Extracting: $ZIP_FILE"
+            unzip -o "$ZIP_FILE"
+          fi
+          if [ ! -f "settings.gradle.kts" ]; then
+            SUB_DIR=$(find . -maxdepth 2 -name "settings.gradle.kts" -printf '%h\n' | head -n 1 || true)
+            if [ -n "$SUB_DIR" ] && [ "$SUB_DIR" != "." ]; then
+              cp -rf "$SUB_DIR"/. .
+            fi
+          fi
+          test -f settings.gradle.kts || { echo "ERROR: Khong tim thay settings.gradle.kts"; exit 1; }
+          test -f native/mp3enc.c || { echo "ERROR: Khong tim thay native/mp3enc.c"; exit 1; }
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Cache LAME MP3 encoder binary (arm64-v8a)
+        id: cache-lame
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/jniLibs/arm64-v8a/libmp3enc.so
+          key: lame-3.100-mp3enc-arm64-v8a-v2
+
+      - name: Build libmp3lame + mp3enc for Android arm64-v8a
+        if: steps.cache-lame.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+            sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
+          fi
+          if [ -f /etc/apt/sources.list ]; then
+            sudo sed -i 's/^# deb-src /deb-src /' /etc/apt/sources.list
+          fi
+          sudo apt-get update -y
+          sudo apt-get install -y dpkg-dev autotools-dev make curl file
+
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR=$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+            NDK_DIR="$ANDROID_HOME/ndk/27.2.12479018"
+          fi
+          echo "Using NDK: $NDK_DIR"
+
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64"
+          API=24
+          TARGET=aarch64-linux-android
+
+          export CC="$TOOLCHAIN/bin/${TARGET}${API}-clang"
+          export AR="$TOOLCHAIN/bin/llvm-ar"
+          export RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
+          export STRIP="$TOOLCHAIN/bin/llvm-strip"
+          export NM="$TOOLCHAIN/bin/llvm-nm"
+
+          WORK="/tmp/lame-android-build"
+          PREFIX="$WORK/prefix"
+          rm -rf "$WORK"
+          mkdir -p "$WORK" "$PREFIX"
+          cd "$WORK"
+
+          if ! apt-get source lame; then
+            curl -fSL "https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz" -o lame.tar.gz
+            tar xzf lame.tar.gz
+          fi
+
+          LAME_DIR=$(find "$WORK" -maxdepth 2 -name "configure" -printf '%h\n' | head -n 1)
+          echo "LAME source dir: $LAME_DIR"
+          cd "$LAME_DIR"
+
+          cp /usr/share/misc/config.sub ./config.sub
+          cp /usr/share/misc/config.guess ./config.guess
+          sed -i '/lame_init_old/d' include/libmp3lame.sym 2>/dev/null || true
+
+          ./configure \
+            --prefix="$PREFIX" \
+            --host=aarch64-linux-android \
+            --enable-static \
+            --disable-shared \
+            --disable-frontend \
+            --disable-decoder \
+            --disable-gtktest \
+            --disable-cpml \
+            --disable-nasm \
+            CFLAGS="-O2 -fPIC -Wno-error=implicit-function-declaration -Wno-error=incompatible-function-pointer-types"
+
+          make -C include install
+          make -C libmp3lame -j"$(nproc)"
+          make -C libmp3lame install
+
+          mkdir -p "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
+          "$CC" -O2 -fPIE \
+            -I"$PREFIX/include" \
+            "$GITHUB_WORKSPACE/native/mp3enc.c" \
+            "$PREFIX/lib/libmp3lame.a" \
+            -lm -pie -Wl,-z,max-page-size=16384 \
+            -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libmp3enc.so"
+          "$STRIP" "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libmp3enc.so"
+          ls -lh "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libmp3enc.so"
+          file "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libmp3enc.so"
+
+      - name: Accept Android SDK licenses & generate keystore
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          keytool -genkeypair -v \
+            -keystore /tmp/release.jks \
+            -storepass texttomp3pass \
+            -keypass texttomp3pass \
+            -alias texttomp3 \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=TextToMP3, OU=App, O=Personal, L=VN, S=VN, C=VN"
+
+      - name: Build Release APK
+        env:
+          KEYSTORE_PATH: /tmp/release.jks
+          KEYSTORE_PASS: texttomp3pass
+          KEY_ALIAS: texttomp3
+          KEY_PASS: texttomp3pass
+        run: |
+          gradle assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk Text-to-MP3.apk
+          ls -lh Text-to-MP3.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Text-to-MP3-APK
+          path: Text-to-MP3.apk
+          retention-days: 30
